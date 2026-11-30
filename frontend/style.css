@@ -440,24 +440,64 @@ header h1 {
     cursor: not-allowed;
 }
 
-.loading {
+/* Progress line: one horizontal sentence ending in "...", nothing rotating. */
+.message.status-message .message-content {
+    font-size: 14px;
+    color: #666;
+    font-style: italic;
+    animation: breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes breathe {
+    50% { opacity: 0.5; }
+}
+
+/* Answer text is rendered from markdown, so give the blocks some air. */
+.message-content p {
+    margin: 0 0 10px;
+}
+
+.message-content p:last-child {
+    margin-bottom: 0;
+}
+
+.message-content ul,
+.message-content ol {
+    margin: 0 0 10px;
+    padding-left: 22px;
+}
+
+.message-content li {
+    margin-bottom: 4px;
+}
+
+.message-content h4 {
+    margin: 0 0 6px;
+    font-size: 15px;
+    font-weight: 700;
+}
+
+.message-content code {
+    background: rgba(0, 0, 0, 0.07);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: 'Courier New', monospace;
+    font-size: 13px;
+}
+
+/* Shown at the end of the answer while tokens are still arriving. */
+.caret {
     display: inline-block;
-    width: 20px;
-    height: 20px;
-    border: 3px solid rgba(255, 255, 255, 0.3);
-    border-radius: 50%;
-    border-top-color: white;
-    animation: spin 0.8s linear infinite;
+    width: 7px;
+    height: 15px;
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    background: #667eea;
+    animation: blink 0.9s steps(1, end) infinite;
 }
 
-@keyframes spin {
-    to { transform: rotate(360deg); }
-}
-
-.message.loading .message-content {
-    display: flex;
-    align-items: center;
-    gap: 10px;
+@keyframes blink {
+    50% { opacity: 0; }
 }
 
 /* Scrollbar styling */

@@ -18,8 +18,10 @@ from agent_graph import (
     resume_with_approval,
     run_agent,
     run_agent_hitl,
-    stream_agent,
+    stream_agent_hitl,
+    stream_approval_resume,
 )
+from guardrails import check_question
 from memory import (
     delete_all_user_memories,
     delete_memory,
@@ -92,6 +94,14 @@ def health() -> dict:
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
+    rejection = check_question(request.question)
+    if rejection:
+        return ChatResponse(
+            question=request.question,
+            answer=rejection["message"],
+            trace=[{"node": None, "event": "rejected", **rejection}],
+            thread_id=request.thread_id or "",
+        )
     result = run_agent(
         request.question,
         thread_id=request.thread_id,
@@ -119,22 +129,44 @@ def usage_reset() -> dict:
     return get_llm_stats()
 
 
-@app.post("/chat/stream")
-def chat_stream(request: ChatRequest) -> StreamingResponse:
+def _sse(events) -> StreamingResponse:
+    """Send graph events as server-sent events, one JSON object per frame.
 
+    json.dumps escapes the newlines inside each payload, so the browser can
+    split the stream on a blank line and never see half an event.
+    """
     def event_stream():
-        for item in stream_agent(
-            request.question,
-            thread_id=request.thread_id,
-            user_id=request.user_id,
-        ):
+        for item in events:
             yield f"data: {json.dumps(item)}\n\n"
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         event_stream(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache"},
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/chat/stream")
+def chat_stream(request: ChatRequest) -> StreamingResponse:
+    """Run a question on the human-in-the-loop graph and stream every event.
+
+    The same run /chat/hitl performs, but delivered as it happens instead of
+    as one JSON body at the end, so the caller sees tool calls and validation
+    while the model is still working. A pause for approval ends the stream;
+    /approval/{thread_id}/stream carries on from it.
+    """
+    rejection = check_question(request.question)
+    if rejection:
+        return _sse([{"node": None, "event": "rejected", **rejection}])
+
+    return _sse(
+        stream_agent_hitl(
+            request.question,
+            thread_id=request.thread_id,
+            user_id=request.user_id,
+            attached_documents=request.attached_documents,
+        )
     )
 
 
@@ -261,6 +293,14 @@ class ApprovalRequest(BaseModel):
 def chat_hitl(request: ChatRequest) -> dict:
     """Start a human-in-the-loop run. Pauses before tool calls and memory
     extraction so the user can review and approve/reject each step."""
+    rejection = check_question(request.question)
+    if rejection:
+        return {
+            "status": "rejected",
+            "answer": rejection["message"],
+            "guardrail": rejection,
+            "thread_id": request.thread_id or "",
+        }
     result = run_agent_hitl(
         request.question,
         thread_id=request.thread_id,
@@ -280,6 +320,19 @@ def check_approval(thread_id: str) -> dict:
 def handle_approval(thread_id: str, request: ApprovalRequest) -> dict:
     """Approve or reject the pending action and resume the graph."""
     return resume_with_approval(thread_id, request.approved, request.feedback)
+
+
+@app.post("/approval/{thread_id}/stream")
+def handle_approval_stream(thread_id: str, request: ApprovalRequest) -> StreamingResponse:
+    """Resume a paused run and stream the rest of it, approvals included.
+
+    Approval splits one question across two HTTP calls by design: the graph
+    cannot hold a connection open indefinitely while a person decides, so the
+    first stream ends at the pause and this one carries on from the checkpoint.
+    """
+    return _sse(
+        stream_approval_resume(thread_id, request.approved, request.feedback)
+    )
 
 
 # -----------------------------

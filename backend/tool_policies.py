@@ -53,6 +53,16 @@ TOOL_POLICIES: dict[str, dict[str, Any]] = {
         "auto_approve": True,
         "description": "Fetch current weather for a city from OpenWeather",
     },
+    "get_local_time": {
+        "priority": "low",
+        "auto_approve": True,
+        "description": "Fetch the local time, date and UTC offset for a place from SavvyCal",
+    },
+    "search_external": {
+        "priority": "low",
+        "auto_approve": True,
+        "description": "Search one external web source chosen from the source table",
+    },
     
     # Medium risk - operations that could have moderate impact
     "extract_memory": {

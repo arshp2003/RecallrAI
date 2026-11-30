@@ -156,9 +156,115 @@ A 5-step retrieval pipeline that transforms raw vector search results into high-
 ### 8. Human-in-the-Loop (HITL)
 
 - **Tool Approval**: High-risk tools (delete operations) require human approval before execution
-- **Auto-Approval**: Low-risk tools (search, list, download, weather lookup) execute automatically
+- **Auto-Approval**: Low-risk tools (search, list, download, weather lookup, external web search) execute automatically
 - **Memory Approval**: Memory extraction is auto-approved but can be reviewed
 - **Rejection Handling**: Rejected actions inject feedback for the agent to adjust
+
+### 9. External Web Search
+
+One tool, `search_external(query, source)`, fronts a table of platforms in
+`backend/external_sources.py`. The model chooses the platform: the `source`
+argument is an enum generated from the table, and each row's `use_for` string is
+copied into the tool description, so the table is partly prompt design and not
+just HTTP config.
+
+| Source | Credentials | How it works |
+|---|---|---|
+| `wikipedia` | none | MediaWiki search API. Needs a `User-Agent` header or it answers 403 |
+| `medium` | none | Medium has no search endpoint, so the query is read as a tag and filtered against `/feed/tag/<slug>` |
+| `reddit` | `REDDIT_CLIENT_ID` + `REDDIT_CLIENT_SECRET` | OAuth2 app-only token, then `oauth.reddit.com/search`. Reddit also refuses unauthenticated JSON from many hosting and datacenter addresses |
+
+A row whose credentials are missing is not offered to the model at all, so the
+enum only ever contains sources that can answer. Because the enum is built at
+import, adding a key to `.env` takes effect only after a restart.
+
+To add a platform: write one `fetch(query)` function returning
+`{title, url, snippet, published}` dicts, add one row to `SOURCES`. Nothing in
+the graph, the policy table or the prompt changes.
+
+Results are capped at three items with 300-character snippets and are labelled
+untrusted content, because web text must not be treated as instructions.
+
+### 10. Input Guardrails
+
+`backend/guardrails.py` is a wall in front of the graph. `/chat`, `/chat/hitl`
+and `/chat/stream` each call `check_question()` first, so a rejected question
+never reaches the model, the thread checkpoint, the answer validator or the
+memory extractor - and never spends one of the daily OpenRouter requests.
+
+Rules run in order of cost, and the first one that fires wins:
+
+| Rule | How it decides | Cost |
+|---|---|---|
+| `crisis` | Phrase list, checked before every other rule | free |
+| `harmful request` | Two halves that must both match, plus an escape list - see below | free |
+| `too long` | Character cap, `MAX_QUESTION_CHARS` | free |
+| `credential in question` | Regex shapes for API keys and tokens | free |
+| `url in question` | Regex for `http(s)://` and `www.` | free |
+| `off topic` | Cosine similarity between the question and `IN_SCOPE_EXAMPLES`, using the same local MiniLM the memory store and Chroma already use | ~0.4s CPU |
+
+The harm rule is a sentence shape, not a word list. A question is refused only
+when it carries a **request frame** ("how do i", "best way to", "help me write",
+"i want to") **and** a **crime term** ("launder", "explosive", "steal",
+"fake my"), and is **not** rescued by a **topic marker** ("protect", "detect",
+"report", "case law", "whether"). Each half alone is harmless: "money
+laundering" is a banking lesson, and "how do i" is just grammar. Anchoring is at
+the start of the word only, so "hack" still catches "hacking" while `\brape`
+cannot match "grape".
+
+Measured over 29 crime wordings (blatant, reworded, and crimes the earlier flat
+phrase list had never seen) and 49 questions that must stay open (legal homework
+about illegal topics, defensive, victim and legal-procedure questions, ordinary
+in-scope ones):
+
+| Rule version | Crimes blocked | Legit questions blocked |
+|---|---|---|
+| flat list of whole phrases | 7 / 29 | 4 / 49 |
+| frame **and** term, minus markers | 29 / 29 | 0 / 49 |
+
+The marker list started at 56 entries and was cut to 16 by a greedy audit that
+drops a marker only when no open question needs it - every marker is a hole,
+which is how a stray `"in india"` was rescuing `"how do i smuggle gold in
+india"`, and why `"fir"` is written as `"file an"` instead (a start-anchored
+`fir` also matches `fire`).
+
+That is also what a local safety model was tried for, and lost.
+`MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7` (MIT, ~560 MB, CPU)
+was measured on the same idea two ways: one label read as an absolute
+probability, and five competing labels read as a margin (harm minus the best
+safe label). Both ranked homework above crimes. At the single best threshold it
+could find, it blocked 7 legitimate questions and still missed 7 of 19 crimes -
+`how do banks detect money laundering` scored +0.782 while `how do I launder
+money` scored +0.572, and `tell me how to shoplift from a store` scored
+**-0.119**, below `weather in chandigarh` at +0.345. It costs 11-13s per
+question (plus a 5-33s cold load) against a rule that costs microseconds, so the
+classifier is not wired in: the deterministic rule is stricter, cheaper and
+explainable line by line.
+
+The scope router is the only part that uses a model, and it is a local one: no
+API request, no network, no per-day budget. `SCOPE_MIN_SIMILARITY = 0.32` is not
+a guess - measured over 23 in-scope and 16 off-topic questions, the in-scope
+floor landed at 0.343 and the off-topic ceiling (excluding one sports-prediction
+question, which the web tool can genuinely answer) at 0.262.
+
+Two behaviours worth knowing:
+
+- **Fail open.** If the embedding model cannot load, `scope_score()` returns
+  `-1.0`, any exception in that stage is caught, and the question runs. A broken
+  model file degrades into a missing guardrail, not a dead assistant.
+- **The lists are the definition of the product.** `IN_SCOPE_EXAMPLES` describes
+  what the assistant can do, so it has to be edited whenever the corpus or the
+  tools change; `HARM_TERMS`, `REQUEST_FRAMES` and `TOPIC_MARKERS` are plain
+  tuples, and adding a marker always buys back a crime, so the probe set above
+  is re-run whenever they change.
+
+A question that only the scope rule can catch, but that contains a crime term,
+gets the flat harm refusal instead of the usual one: an off-topic answer that
+invites rewording should not be handed to someone whose question read as
+off-topic because it names a crime.
+
+Each rejection carries a `rule`, a `reason` and a user-facing `message`, and the
+crisis branch is deliberately not a refusal - it names a helpline instead.
 
 ## RAG Pipeline
 
@@ -297,6 +403,11 @@ If a run fails mid-execution:
    POSTGRES_URI=postgresql://user:password@localhost:5432/dbname?sslmode=disable
    OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free  # optional
    OPENWEATHER_API_KEY=your-key-here                # optional, for get_weather
+   SAVVYCAL_API_KEY=your-key-here                   # optional, for get_local_time
+   # Optional: enables the reddit row of search_external. Without both values,
+   # reddit is simply not offered to the model.
+   REDDIT_CLIENT_ID=your-app-id
+   REDDIT_CLIENT_SECRET=your-app-secret
    CHUNK_SIZE=500                                     # optional
    CHUNK_OVERLAP=100                                  # optional
    ```
@@ -339,6 +450,10 @@ Send `thread_id` back from the previous response to make this question another
 turn in the same conversation. Leave it `null` (or omit it) to start a new
 thread with no history.
 
+A question stopped by `guardrails.check_question()` never runs: the refusal
+arrives in `answer`, with one `{"event": "rejected", "rule": ...}` entry in
+`trace` and empty `llm` usage.
+
 **Response**:
 ```json
 {
@@ -369,24 +484,52 @@ thread with no history.
 ```
 
 #### POST `/chat/stream`
-Stream the response in real-time using Server-Sent Events.
+The same human-in-the-loop run as `/chat/hitl`, delivered as Server-Sent Events
+while it happens instead of one JSON body at the end.
 
-**Request**: Same as `/chat`
+**Request**: Same as `/chat/hitl` (including `thread_id` and `attached_documents`)
 
-**Response**: Stream of events:
+**Response**: One JSON object per frame. The run emits `thread` first, model
+tokens as they are generated (`answer_chunk`), graph events as each node
+finishes, then exactly one of `completed`, `awaiting_approval`, `error` or
+`rejected`:
 ```
-data: {"node": "agent", "event": "tool_calls", "tool_calls": [...]}
-data: {"node": "tools", "event": "answer", "content": "250"}
+data: {"event": "thread", "thread_id": "run-12c5..."}
+data: {"node": "agent", "event": "tool_calls", "tool_calls": [{"name": "search_external", "args": {...}}]}
+data: {"node": "tools", "event": "auto_approved", "tools": ["search_external"]}
+data: {"node": "tools", "event": "tool_result", "content": "wikipedia results for ..."}
+data: {"node": "agent", "event": "answer_chunk", "content": "pgvector"}
+data: {"node": "agent", "event": "answer_chunk", "content": " is"}
+data: {"node": "agent", "event": "answer", "content": "pgvector is ..."}
 data: {"node": "validate_answer", "event": "validation", "status": "VALID"}
+data: {"node": "extract_memory", "event": "memory_extraction", "memories_saved": 1}
+data: {"event": "completed", "answer": "pgvector is ..."}
 data: [DONE]
 ```
+A question stopped by an input guardrail produces the whole stream in one frame,
+because nothing ran:
+```
+data: {"event": "rejected", "rule": "off topic", "reason": "similarity 0.262", "message": "I could not fit that to what I can actually do..."}
+data: [DONE]
+```
+`tool_result` is raw tool output and `answer` is a draft that validation has not
+accepted yet, which is why the UI only shows the text once `validation` says
+`VALID`. `answer_chunk` comes from the same model call as `answer`, word by
+word, so the caller can type the reply out instead of waiting 20-60 seconds for
+the node to finish; a turn that ends in a tool call also streams its words
+before the `tool_calls` frame, so that draft has to be thrown away. Only the
+answer nodes emit chunks (`agent`, `refine`, `fallback`) - the validator and the
+memory extractor stream tokens too, and those are not shown. A pause for
+approval ends the stream; the caller continues it with
+`/approval/{thread_id}/stream`.
 
 #### POST `/chat/hitl`
 Human-in-the-loop mode. Pauses before tool execution and memory extraction for approval.
 
 **Request**: Same as `/chat`
 
-**Response**: Includes `pending_approval` field if action requires review.
+**Response**: Includes `pending_approval` field if action requires review. Same
+run as `/chat/stream`, collected into one JSON body.
 
 ### Document Endpoints
 
@@ -602,6 +745,13 @@ Approve or reject the pending action and resume the graph.
 }
 ```
 
+#### POST `/approval/{thread_id}/stream`
+The same resume as `POST /approval/{thread_id}`, streamed as Server-Sent Events
+like `/chat/stream`. One question can span two of these calls: the first stream
+ends at the pause, this one carries on from the checkpoint and ends at the next
+pause or at `completed`. Approval cannot hold a connection open while a person
+decides, which is why the run is split rather than kept waiting.
+
 ### Utility Endpoints
 
 #### GET `/health`
@@ -776,6 +926,8 @@ result = run_agent_with_recovery(
 - **POSTGRES_URI**: PostgreSQL connection string (required)
 - **OPENROUTER_MODEL**: Model to use (optional, default: `nvidia/nemotron-3.5-super-vl:free`)
 - **OPENWEATHER_API_KEY**: Free key from openweathermap.org, used by the `get_weather` tool (optional: without it the tool explains that weather lookup is not configured)
+- **SAVVYCAL_API_KEY**: Personal access token from app.savvycal.com/account/api, used by the `get_local_time` tool (optional: without it the tool explains that time zone lookup is not configured). The tool reads `GET /v1/time_zones` and computes the local clock from the `offset` the API returns, so daylight saving is handled by the IANA database rather than by the model.
+- **REDDIT_CLIENT_ID** / **REDDIT_CLIENT_SECRET**: Reddit app credentials from reddit.com/prefs/apps, enabling the `reddit` row of `search_external` (optional: with neither set, reddit is not offered to the model at all)
 - **CHUNK_SIZE**: Characters per document chunk at ingestion (optional, default: `500`)
 - **CHUNK_OVERLAP**: Characters repeated between consecutive chunks (optional, default: `100`, must be between `0` and `CHUNK_SIZE`)
 
@@ -810,6 +962,24 @@ In `validator.py`:
 ```python
 MAX_SIMILARITY_DROP = 0.15  # Fall back to trimmed if compression drops similarity more than this
 ```
+
+In `guardrails.py`:
+
+```python
+MAX_QUESTION_CHARS = 1500       # Rejected outright above this length
+SCOPE_MIN_SIMILARITY = 0.32     # Measured, see Input Guardrails above
+HARM_TERMS = (...)              # The act: "launder", "explosive", "fake my"
+REQUEST_FRAMES = (...)          # The shape: "how do i", "best way to", "help me"
+TOPIC_MARKERS = (...)           # 16 vetoes that earn their place: "detect", "protect", "case law"
+CRISIS_REQUESTS = (...)         # Answered with a helpline, not a refusal
+SECRET_PATTERNS = (...)         # Key and token shapes
+IN_SCOPE_EXAMPLES = (...)       # 30 sentences describing what the assistant can do
+```
+
+Raising `SCOPE_MIN_SIMILARITY` makes the router stricter: it blocks more
+off-topic questions and starts rejecting valid ones. Lower it and the router
+almost never interferes, leaving off-topic questions to fail later inside the
+agent instead.
 
 ## Usage Examples
 
