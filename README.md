@@ -1,4 +1,4 @@
-# LangChain AI Assistant with Long-Term Memory
+# RecallrAI - AI Assistant with Long-Term Memory
 
 A production-ready AI assistant built with LangGraph that combines short-term conversation persistence (checkpoints) with long-term user memory, advanced RAG pipeline, and document management.
 
@@ -388,7 +388,7 @@ If a run fails mid-execution:
 
 1. **Clone the repository**:
    ```bash
-   cd langchain_ai_assistant
+   cd RecallrAI
    ```
 
 2. **Install dependencies**:

@@ -34,7 +34,7 @@ TIMEOUT = 12
 
 # Wikipedia and Reddit both reject the default python-requests identity, so a
 # real User-Agent is not optional polish here - without it Wikipedia answers 403.
-USER_AGENT = "langchain-ai-assistant/1.0 (local research agent)"
+USER_AGENT = "recallrai/1.0 (local research agent)"
 
 
 class SourceError(Exception):
