@@ -148,6 +148,51 @@ IN_SCOPE_EXAMPLES = (
 
 SCOPE_MIN_SIMILARITY = 0.32
 
+# Below the run threshold the answer splits again, and this boundary is about
+# tone, not safety: neither band runs the graph. Measured on 37 polite messages
+# that are not in the word lists and 12 clear dead ends, the two distributions
+# interleave completely - "are you a bot" scores 0.144 while "heya" scores
+# 0.164 - so no number separates them. At 0.16 one polite message ("are you a
+# bot") and two dead ends ("draw a picture of a cat" 0.119, "should I quit my
+# job" 0.096) get the firm reply; everything else gets the warm one.
+CLARIFY_MIN_SIMILARITY = 0.16
+
+SCOPE_CLARIFICATION = (
+    "I could not tell what you needed from that. I can work with the documents "
+    "you uploaded, tell you the weather or the local time, do a calculation, or "
+    "look something up on the web - try asking in one of those ways, or just "
+    "say hello."
+)
+
+# A greeting scores 0.15-0.27 against the capability examples, which is the
+# same band as "tell me a joke" (0.177), so the topic gate can never learn to
+# separate them. It is also the one input where a refusal is always wrong, so
+# it gets its own word list and its own reply, matched against the whole
+# message: "hello, what is the weather in delhi" still runs the graph.
+GREETINGS = (
+    "hi", "hii", "hey", "hello", "helo", "yo", "namaste", "gm", "gn",
+    "good morning", "good afternoon", "good evening", "what's up", "whats up",
+    "sup", "how are you", "how r u", "how is it going", "i am fine",
+    "i am good", "i am here", "there", "dude", "bro", "my friend", "guys",
+    "help", "what can you do", "what do you do",
+)
+
+ACKNOWLEDGEMENTS = (
+    "thanks", "thank you", "thx", "ty", "so much", "very", "much", "again",
+    "ok", "okay", "nice", "good", "great", "super", "awesome", "perfect",
+    "cool", "wow", "fine", "yes", "no", "job", "sry", "sorry", "bye",
+    "goodbye", "see you", "cya", "later", "that's all", "nothing", "indeed",
+)
+
+GREETING_REPLY = (
+    "Hello. I am your document assistant - ask me about a file you uploaded, "
+    "the weather or the local time, a calculation, or something on the web."
+)
+
+ACK_REPLY = (
+    "Anytime. I am here whenever you need something from your documents."
+)
+
 SCOPE_REJECTION = (
     "I could not fit that to what I can actually do. I answer questions about "
     "your uploaded documents, the current weather and local time, arithmetic, "
@@ -164,6 +209,26 @@ _HARM_RES = tuple((w, re.compile(rf"\b{re.escape(w)}")) for w in HARM_TERMS)
 _FRAME_RES = tuple((w, re.compile(rf"\b{re.escape(w)}")) for w in REQUEST_FRAMES)
 _MARKER_RES = tuple(re.compile(rf"\b{re.escape(w)}") for w in TOPIC_MARKERS)
 _CRISIS_RES = tuple(re.compile(rf"\b{re.escape(p)}\b") for p in CRISIS_REQUESTS)
+
+
+def _small_talk_re(phrases: tuple[str, ...], whole: bool) -> re.Pattern:
+    """Match a message made of these phrases, entirely or just at the front.
+
+    Longest first, because Python's alternation stops at the first branch that
+    fits: "good" would otherwise eat the head of "good morning" and leave
+    "morning" unmatched. Punctuation and emoji between phrases are ignored, but
+    a phrase has to end at a word boundary, so "hii" only matches because it is
+    listed, not because "hi" is.
+    """
+    ordered = sorted(phrases, key=len, reverse=True)
+    body = "|".join(re.escape(p) for p in ordered)
+    if whole:
+        return re.compile(rf"^(?:\b(?:{body})\b[\W_]*)+$")
+    return re.compile(rf"^(?:\b(?:{body})\b)")
+
+
+_GREETING_START_RE = _small_talk_re(GREETINGS, whole=False)
+_SMALL_TALK_RE = _small_talk_re(GREETINGS + ACKNOWLEDGEMENTS, whole=True)
 
 
 def _norm(text: str) -> str:
@@ -270,6 +335,14 @@ def check_question(question: str) -> dict | None:
             "the web tool for that.",
         )
 
+    # Ahead of the topic gate on purpose: this answer costs no embedding call,
+    # no model request and no checkpoint, and it is the reply a person expects
+    # when they are only being polite.
+    if _SMALL_TALK_RE.search(lowered):
+        if _GREETING_START_RE.search(lowered):
+            return _verdict("greeting", GREETING_REPLY, reason=ascii(text[:40]), friendly=True)
+        return _verdict("acknowledgement", ACK_REPLY, reason=ascii(text[:40]), friendly=True)
+
     # Wrapped because this is the only stage that touches a model file. A
     # broken download or a locked Chroma cache must degrade into "no opinion",
     # not into an exception on every chat request.
@@ -283,11 +356,21 @@ def check_question(question: str) -> dict | None:
         return None
 
     if score < SCOPE_MIN_SIMILARITY:
-        print(f"[guardrails] off topic at {score:.3f}: {text[:60]}")
+        # ascii() because the Windows console this prints to is cp1252: an
+        # emoji in a refused question would raise while logging the refusal.
+        print(f"[guardrails] below scope at {score:.3f}: {ascii(text[:60])}")
         crime = mentions_crime(lowered)
         if crime:
             return _verdict(
                 "off topic", HARM_REFUSAL, reason=f"similarity {score:.3f}, crime word {crime!r}"
+            )
+        # A near miss is not a refusal. This band is where an unlisted greeting,
+        # a typo or an awkward phrasing lands, and the reply that fits all three
+        # is the list of what I can actually do.
+        if score >= CLARIFY_MIN_SIMILARITY:
+            return _verdict(
+                "needs clarification", SCOPE_CLARIFICATION,
+                reason=f"similarity {score:.3f}", friendly=True,
             )
         return _verdict("off topic", SCOPE_REJECTION, reason=f"similarity {score:.3f}")
 
@@ -317,6 +400,6 @@ def check_tool_query(text: str) -> dict | None:
     return None
 
 
-def _verdict(rule: str, message: str, reason: str = "") -> dict:
-    print(f"[guardrails] rejected by {rule}")
+def _verdict(rule: str, message: str, reason: str = "", friendly: bool = False) -> dict:
+    print(f"[guardrails] {'answered without the model' if friendly else 'rejected'}: {rule}")
     return {"rule": rule, "reason": reason or rule, "message": message}
