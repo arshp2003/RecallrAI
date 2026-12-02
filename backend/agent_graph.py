@@ -64,6 +64,13 @@ SAVVYCAL_ZONES = "https://api.savvycal.com/v1/time_zones"
 
 MAX_ATTEMPTS = 2
 
+# A tool round is three node runs (agent, check_tool_approval, tools) and our
+# heaviest replayed path is 25 of them: six rounds, final agent, validate, two
+# refines, fallback and extract_memory. LangGraph stops a run that reaches its
+# limit before it can exit, so the default ceiling of 25 would kill that answer
+# even after every node had run. This number is a deliberate tool-round budget.
+RECURSION_LIMIT = 30
+
 
 # State is the graph's working memory: nodes write to it and every node boundary
 # is checkpointed. Context is different - read-only input for the run, which
@@ -1430,13 +1437,26 @@ def resume_with_approval(thread_id: str, approved: bool, feedback: str = "") -> 
 # 8. Run graph as event stream (checkpointed + resumable)
 # -----------------------------
 
-def _thread_config(thread_id: str | None) -> dict:
+def _thread_config(
+    thread_id: str | None,
+    *,
+    user_id: str | None = None,
+    entrypoint: str = "graph",
+) -> dict:
     """Build a LangGraph config routing a run to a checkpoint thread.
 
     A missing thread_id gets a fresh unique id so independent runs never
     share (and append to) the same checkpointed message history.
+
+    Metadata is what makes a finished run findable: LangGraph stamps it onto
+    every step of the trace, so "who was asking and which route started it"
+    is answered by the run itself instead of a print line.
     """
-    return {"configurable": {"thread_id": thread_id or f"run-{uuid.uuid4().hex}"}}
+    return {
+        "configurable": {"thread_id": thread_id or f"run-{uuid.uuid4().hex}"},
+        "recursion_limit": RECURSION_LIMIT,
+        "metadata": {"user_id": user_id or "anonymous", "entrypoint": entrypoint},
+    }
 
 
 def _run_context(user_id: str | None) -> AssistantContext:
@@ -1695,7 +1715,7 @@ def stream_agent_hitl(
     next turn, the graph events while it works, then exactly one of
     'completed', 'awaiting_approval' or 'error'.
     """
-    config = _thread_config(thread_id)
+    config = _thread_config(thread_id, user_id=user_id, entrypoint="chat_stream")
     resolved_thread_id = config["configurable"]["thread_id"]
     yield {"node": None, "event": "thread", "thread_id": resolved_thread_id}
 
@@ -1716,7 +1736,7 @@ def stream_agent_hitl(
 
 def stream_approval_resume(thread_id: str, approved: bool, feedback: str = ""):
     """Continue a paused HITL run after review, yielding its events live."""
-    config = _thread_config(thread_id)
+    config = _thread_config(thread_id, entrypoint="approval_resume")
     graph = get_agent_hitl()
     snapshot = graph.get_state(config)
 
@@ -1798,7 +1818,7 @@ def stream_agent(question: str, thread_id: str | None = None, user_id: str | Non
         "user_id": user_id or "",
         "user_memories": user_memories,
     }
-    config = _thread_config(thread_id)
+    config = _thread_config(thread_id, user_id=user_id, entrypoint="stream")
     yield from _events_from(get_agent().stream(inputs, config, context=_run_context(user_id), stream_mode="updates"))
 
 
@@ -1828,7 +1848,7 @@ def run_agent(question: str, thread_id: str | None = None, user_id: str | None =
     answer = ""
     before = get_llm_stats()
 
-    config = _thread_config(thread_id)
+    config = _thread_config(thread_id, user_id=user_id, entrypoint="chat")
     resolved_thread_id = config["configurable"]["thread_id"]
 
     user_memories = load_memories_for_prompt(user_id, question)
@@ -1888,7 +1908,7 @@ def run_agent_with_recovery(
     timeout, crash, etc.) does not lose progress: the pending node is retried
     from the last good checkpoint instead of restarting the whole run.
     """
-    config = _thread_config(thread_id)
+    config = _thread_config(thread_id, user_id=user_id, entrypoint="chat_recovery")
     resolved_thread_id = config["configurable"]["thread_id"]
 
     trace: list = []
